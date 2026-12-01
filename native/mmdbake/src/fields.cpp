@@ -150,23 +150,27 @@ namespace
         }
     }
 
-    void PreTick(btDynamicsWorld* world, btScalar timeStep)
-    {
-        if (g_fields.empty()) return;
-        auto& objs = world->getCollisionObjectArray();
-        for (int i = 0; i < objs.size(); i++)
-        {
-            btRigidBody* b = btRigidBody::upcast(objs[i]);
-            if (!b || b->isStaticOrKinematicObject() || b->getInvMass() <= 0) continue;
-            glm::vec3 p = Swap(b->getCenterOfMassPosition()) * g_scale;   // Blender units
-            glm::vec3 F(0);
-            for (const Field& f : g_fields) F += Force(f, p);
-            if (F == glm::vec3(0)) continue;
-            // newtons in Blender units -> Bullet units (same mass, lengths / scale)
-            b->applyCentralImpulse(Swap(F / g_scale) * timeStep);
-        }
-    }
+}
 
+void Apply(btDynamicsWorld* world, float timeStep)
+{
+    if (g_fields.empty()) return;
+    auto& objs = world->getCollisionObjectArray();
+    for (int i = 0; i < objs.size(); i++)
+    {
+        btRigidBody* b = btRigidBody::upcast(objs[i]);
+        if (!b || b->isStaticOrKinematicObject() || b->getInvMass() <= 0) continue;
+        glm::vec3 p = Swap(b->getCenterOfMassPosition()) * g_scale;   // Blender units
+        glm::vec3 F(0);
+        for (const Field& f : g_fields) F += Force(f, p);
+        if (F == glm::vec3(0)) continue;
+        // newtons in Blender units -> Bullet units (same mass, lengths / scale)
+        b->applyCentralImpulse(Swap(F / g_scale) * timeStep);
+    }
+}
+
+namespace
+{
     void ApplyFrame()
     {
         for (size_t i = 0; i < g_fields.size(); i++)
@@ -222,8 +226,4 @@ bool SetFrame(unsigned frame)
     return true;
 }
 
-void Install(btDiscreteDynamicsWorld* world)
-{
-    if (Active()) world->setInternalTickCallback(PreTick, nullptr, true);
-}
 }

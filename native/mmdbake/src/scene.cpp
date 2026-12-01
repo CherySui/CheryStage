@@ -51,6 +51,7 @@
 
 #include "stream_io.h"
 #include "fields.h"
+#include "ticks.h"
 
 namespace
 {
@@ -311,7 +312,7 @@ namespace
     }
 }
 
-int RunScene(const std::string& specPath, int warmup, int settle, float fps, int substeps, float dt, const std::string& fieldsArg)
+int RunScene(const std::string& specPath, int warmup, int settle, float fps, int substeps, float dt, const std::string& fieldsArg, bool interp)
 {
     using clk = std::chrono::steady_clock;
     auto t0 = clk::now();
@@ -419,6 +420,8 @@ int RunScene(const std::string& specPath, int warmup, int settle, float fps, int
             }
     }
 
+    ticks::Install(world, interp);
+
     // ---- colliders ----
     std::vector<Collider> colliders;
     FILE* cfp = nullptr; uint32_t cN = 0, cNf = 0; int32_t cFirst = 0;
@@ -433,7 +436,6 @@ int RunScene(const std::string& specPath, int warmup, int settle, float fps, int
     if (!fieldsPath.empty())
     {
         if (!fields::Load(fieldsPath, worldScale)) { std::fprintf(stderr, "ERROR: bad force field file: %s\n", fieldsPath.c_str()); return 1; }
-        fields::Install(world);
         std::printf("force fields: %u\n", fields::Count());
     }
     std::printf("scene: %zu models, %zu rigid bodies, %zu joints, %u colliders, inter-model %s, ground %s, scale %.5f\n",
@@ -467,6 +469,7 @@ int RunScene(const std::string& specPath, int warmup, int settle, float fps, int
         if (cN) setColliders(useFirst ? cFirstFrame : cFrame);
         auto b = clk::now(); tPose += std::chrono::duration<double>(b - a).count();
         for (auto& m : models) for (auto& rb : *m.model->GetPhysicsManager()->GetRigidBodys()) rb->SetActivation(true);
+        ticks::BeginFrame(dt);
         phys->Update(dt);
         syncBack();
         tPhys += since(b);
@@ -479,6 +482,7 @@ int RunScene(const std::string& specPath, int warmup, int settle, float fps, int
     {
         rb->SetActivation(false); rb->ResetTransform(); rb->Reset(phys);
     }
+    ticks::BeginFrame(1.0f / 60.0f);
     phys->Update(1.0f / 60.0f);
     syncBack();
     double tLoad = since(t0);

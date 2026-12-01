@@ -14,6 +14,8 @@
 //   --substeps N     max physics sub steps per frame (default 10)
 //   --threads N      physics worker threads (default: min(8, CPU cores), 1 = single-threaded)
 //   --fields F.mbf   Blender force fields (see fields.h), armature object space
+//   --no-interp      bone-driven bodies jump to each frame's pose at once (MMD behaviour) instead of
+//                    moving with the physics sub steps (see ticks.h)
 //
 // .mbk layout (little endian):
 //   char[8] "MMDBAKE1"; u32 version(=1); u32 boneCount; u32 frameCount; i32 firstFrame
@@ -34,6 +36,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -48,6 +51,7 @@
 #include <LinearMath/btThreads.h>
 #include "stream_io.h"
 #include "fields.h"
+#include "ticks.h"
 
 namespace saba { extern int g_mmdPhysicsThreads; }
 
@@ -63,10 +67,10 @@ static void Usage()
     std::fprintf(stderr,
         "usage: mmdbake <model.pmx> <motion.vmd> <out.mbk> [--start N] [--end N]\n"
         "               [--warmup N] [--settle N] [--fps F] [--substeps N] [--threads N]\n"
-        "               [--pose file.mbp] [--dt seconds] [--stream pid]\n");
+        "               [--pose file.mbp] [--dt seconds] [--stream pid] [--fields file.mbf] [--no-interp]\n");
 }
 
-int RunScene(const std::string& specPath, int warmup, int settle, float fps, int substeps, float dt, const std::string& fieldsPath);
+int RunScene(const std::string& specPath, int warmup, int settle, float fps, int substeps, float dt, const std::string& fieldsPath, bool interp);
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -83,6 +87,9 @@ int wmain(int argc, wchar_t** argv)
     float fps = 120.0f;
     float dt = 1.0f / 30.0f;
     std::string posePath, fieldsPath;
+    bool interp = true;
+    float follow = 0.0f;
+    int iterations = 0;
 
     for (int i = sceneMode ? 3 : 4; i < argc; i++)
     {
@@ -102,7 +109,23 @@ int wmain(int argc, wchar_t** argv)
         else if (a == "--dt") dt = std::stof(next());
         else if (a == "--stream") streamio::Enable(std::stoul(next()));
         else if (a == "--fields") fieldsPath = next();
+        else if (a == "--no-interp") interp = false;
+        else if (a == "--follow") follow = std::stof(next());
+        else if (a == "--iterations") iterations = std::stoi(next());
         else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); Usage(); return 2; }
+    }
+    ticks::SetOptions(follow, iterations);
+    if (follow > 0 || iterations > 0) std::printf("follow %.2f, solver iterations %d\n", follow, iterations);
+
+    // Enough sub steps for one frame at the physics rate (+1 for Bullet's leftover time). With fewer,
+    // Bullet drops the rest of the frame time and the physics runs in slow motion (looks weightless).
+    {
+        int need = (int)std::ceil(fps * dt - 1e-3f) + 1;
+        if (substeps < need)
+        {
+            std::printf("substeps: %d -> %d (%.0f Hz at %.4f s per frame)\n", substeps, need, fps, dt);
+            substeps = need;
+        }
     }
 
     if (sceneMode)
@@ -119,7 +142,7 @@ int wmain(int argc, wchar_t** argv)
             }
         }
         std::printf("physics threads: %d\n", std::max(1, saba::g_mmdPhysicsThreads));
-        int rc = RunScene(vmdPath /* = spec file */, warmup, settle, fps, substeps, dt, fieldsPath);
+        int rc = RunScene(vmdPath /* = spec file */, warmup, settle, fps, substeps, dt, fieldsPath, interp);
         // Rigid bodies were moved between worlds: skip teardown, all output is already on disk.
         std::fflush(stdout); std::fflush(stderr);
         std::_Exit(rc);
@@ -322,6 +345,7 @@ int wmain(int argc, wchar_t** argv)
         auto c = clk::now(); tMorph += std::chrono::duration<double>(c - b).count();
         model->UpdateNodeAnimation(false);
         auto d = clk::now(); tNode += std::chrono::duration<double>(d - c).count();
+        ticks::BeginFrame(dt);
         model->UpdatePhysicsAnimation(dt);
         auto e = clk::now(); tPhys += std::chrono::duration<double>(e - d).count();
         model->UpdateNodeAnimation(true);
@@ -359,6 +383,7 @@ int wmain(int argc, wchar_t** argv)
             nd->SetGlobalTransform(G[ni]);
         }
         auto d = clk::now(); tNode += std::chrono::duration<double>(d - a).count();
+        ticks::BeginFrame(dt);
         model->UpdatePhysicsAnimation(dt);
         tPhys += since(d);
     };
@@ -366,11 +391,12 @@ int wmain(int argc, wchar_t** argv)
         return streamio::Read(dst.data(), sizeof(float), dst.size(), pfp) == dst.size();
     };
 
+    ticks::Install(model->GetMMDPhysics()->GetDynamicsWorld(), interp);
+
     // Force fields: VMD input has no Blender pose to measure the scale, MMD Tools imports at 0.08
     if (!fieldsPath.empty())
     {
         if (!fields::Load(fieldsPath, poseMode ? pScale : 0.08f)) { std::fprintf(stderr, "ERROR: bad force field file: %s\n", fieldsPath.c_str()); return 1; }
-        fields::Install(model->GetMMDPhysics()->GetDynamicsWorld());
         std::printf("force fields: %u\n", fields::Count());
         std::fflush(stdout);
     }

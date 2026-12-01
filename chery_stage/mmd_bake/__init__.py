@@ -155,6 +155,40 @@ def write_curve(cb, data_path, index, group, xs, ys):
     fc.update()
 
 
+def write_curve_range(cb, data_path, index, group, xs, ys):
+    """Like write_curve, but keys outside [xs[0], xs[-1]] already on the curve are kept
+    (writing into the motion action: hand-keyed frames before / after the bake stay)."""
+    fc = cb.fcurves.find(data_path, index=index)
+    if fc is None or not len(fc.keyframe_points):
+        write_curve(cb, data_path, index, group, xs, ys)
+        return
+    n = len(fc.keyframe_points)
+    co = np.empty(n * 2, dtype=np.float32)
+    fc.keyframe_points.foreach_get("co", co)
+    ip = np.empty(n, dtype=np.int32)
+    fc.keyframe_points.foreach_get("interpolation", ip)
+    co = co.reshape(n, 2)
+    keep = (co[:, 0] < xs[0] - 1e-3) | (co[:, 0] > xs[-1] + 1e-3)
+    all_x = np.concatenate([co[keep, 0], xs])
+    all_y = np.concatenate([co[keep, 1], ys])
+    all_ip = np.concatenate([ip[keep], np.full(len(xs), BEZIER_ID, dtype=np.int32)])
+    o = np.argsort(all_x, kind="stable")
+    grp = fc.group
+    cb.fcurves.remove(fc)
+    fc = cb.fcurves.new(data_path, index=index)   # new curve, not muted: the physics lives here now
+    fc.group = grp or group
+    fc.keyframe_points.add(len(o))
+    out = np.empty(len(o) * 2, dtype=np.float32)
+    out[0::2] = all_x[o]
+    out[1::2] = all_y[o]
+    fc.keyframe_points.foreach_set("co", out)
+    fc.keyframe_points.foreach_set("interpolation", all_ip[o])
+    fc.update()
+
+
+BEZIER_ID = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["BEZIER"].value
+
+
 # --------------------------------------------------------------------------- #
 # model helpers
 # --------------------------------------------------------------------------- #
@@ -213,7 +247,11 @@ def detect_frame_offset(arm, scene):
 # --------------------------------------------------------------------------- #
 # core: apply baked data
 # --------------------------------------------------------------------------- #
-def apply_bake(arm, data, frame_offset, report):
+def apply_bake(arm, data, frame_offset, report, pose_path=None, to_action=False, step=1):
+    """pose_path: the pose file sampled from Blender for this bake (Blender action input), used for
+    parent bones that exist only in Blender (e.g. bones added for a control rig).
+    to_action: write the keys into the motion action instead of the NLA physics layer.
+    step: one key every `step` frames (the last frame is always keyed)."""
     pbones = arm.pose.bones
     bones = arm.data.bones
 
@@ -255,20 +293,49 @@ def apply_bake(arm, data, frame_offset, report):
     need = sorted(need)
     col = {n: k for k, n in enumerate(need)}
 
+    def pmx_pose(i, rest_m):
+        S = np.zeros((nf, 4, 4))
+        S[:, :3, :3] = quat_to_mat(data.frames[:, i, 0:4])
+        S[:, :3, 3] = data.frames[:, i, 4:7] * scale
+        S[:, 3, 3] = 1.0
+        return S @ rest_m
+
     rest = np.stack([to_np(bones[n].matrix_local) for n in need])  # (K,4,4)
     pose = np.empty((nf, len(need), 4, 4))
+    extra = []   # parents that are not in the PMX
     for k, n in enumerate(need):
         if k % 25 == 0:
             yield ("prep", k, len(need) * 2)
         i = bl2idx.get(n)
         if i is None:
-            pose[:, k] = rest[k]  # parent not in PMX: assume rest pose
+            extra.append(k)
             continue
-        S = np.zeros((nf, 4, 4))
-        S[:, :3, :3] = quat_to_mat(data.frames[:, i, 0:4])
-        S[:, :3, 3] = data.frames[:, i, 4:7] * scale
-        S[:, 3, 3] = 1.0
-        pose[:, k] = S @ rest[k]
+        pose[:, k] = pmx_pose(i, rest[k])
+
+    if extra:
+        # 1) the pose sampled from Blender has every bone, these included
+        sampled = {}
+        if pose_path:
+            try:
+                sampled = pose_input.read_pose_bones(pose_path, [mmd_name(pbones[need[k]]) for k in extra],
+                                                     data.first_frame, nf)
+            except Exception as e:
+                print("[CheryStage mmd_bake] pose file:", e)
+        for k in extra:
+            n = need[k]
+            S = sampled.get(mmd_name(pbones[n]))
+            if S is not None:
+                pose[:, k] = S @ rest[k]
+                continue
+            # 2) follow the nearest ancestor that is in the PMX, keeping the rest offset to it
+            a = bones[n].parent
+            while a is not None and a.name not in bl2idx:
+                a = a.parent
+            if a is None:
+                pose[:, k] = rest[k]
+                continue
+            rest_a = to_np(a.matrix_local)
+            pose[:, k] = pmx_pose(bl2idx[a.name], rest_a) @ (rigid_inv(rest_a) @ rest[k])
 
     tk = np.array([col[n] for n in targets])
     pose_t = pose[:, tk]  # (F,T,4,4)
@@ -293,10 +360,23 @@ def apply_bake(arm, data, frame_offset, report):
     quat = make_continuous(mat_to_quat(basis[..., :3, :3]))
     del basis
 
+    if step > 1:   # sparser keys: every step-th frame plus the last one
+        sel = np.arange(0, nf, step)
+        if sel[-1] != nf - 1:
+            sel = np.append(sel, nf - 1)
+        xs, loc, quat = xs[sel], loc[sel], quat[sel]
 
-    # physics goes to its own NLA layer; the motion action is never modified
     layers.exit_tweak(arm)   # strips cannot change while a layer is being edited
-    act, slot, cb = layers.prepare_physics_action(arm)
+    if to_action:
+        # straight into the motion action; a physics layer would sit on top of it, so it goes
+        if layers.find_track(arm) is not None:
+            layers.delete_physics_layer(arm)
+        cb = get_channelbag(arm)
+        write = write_curve_range
+    else:
+        # physics goes to its own NLA layer; the motion action is never modified
+        act, slot, cb = layers.prepare_physics_action(arm)
+        write = write_curve
     for j, n in enumerate(targets):
         if j % 4 == 0:
             yield ("write", j, len(targets))
@@ -313,11 +393,11 @@ def apply_bake(arm, data, frame_offset, report):
                 if fc is not None:
                     cb.fcurves.remove(fc)
         for ax in range(3):
-            write_curve(cb, f'pose.bones["{n}"].location', ax, grp, xs, loc[:, j, ax])
+            write(cb, f'pose.bones["{n}"].location', ax, grp, xs, loc[:, j, ax])
         for ax in range(4):
-            write_curve(cb, f'pose.bones["{n}"].rotation_quaternion', ax, grp, xs, quat[:, j, ax])
+            write(cb, f'pose.bones["{n}"].rotation_quaternion', ax, grp, xs, quat[:, j, ax])
 
-    muted = layers.finish_physics_layer(arm, act, slot, set(targets))
+    muted = 0 if to_action else layers.finish_physics_layer(arm, act, slot, set(targets))
     yield ("done", (len(targets), scale, int(xs[0]), int(xs[-1]), muted), None)
 
 
@@ -351,6 +431,25 @@ class CheryMMDBakeSettings(bpy.types.PropertyGroup):
     fps: FloatProperty(name="物理步频", default=120.0, min=30.0, max=1000.0,
                        description="物理内部每秒步数，越高越稳越慢")
     substeps: IntProperty(name="最大子步", default=10, min=1, max=100)
+    write_mode: EnumProperty(
+        name="写入",
+        items=[("LAYER", "物理层", "写入独立的 NLA 物理层，原动作不变，可开关、可删除、可加调整层"),
+               ("ACTION", "动作", "直接写成原动作里的关键帧（替换烘焙范围内物理骨骼的关键帧，范围外的保留）")],
+        default="LAYER")
+    key_step: IntProperty(name="帧步长", default=1, min=1, max=30,
+                          description="每隔几帧打一个关键帧（1 = 每帧；最后一帧总会打）。"
+                                      "步长越大越方便手调，但快速摆动的细节会被抹平")
+    follow: FloatProperty(
+        name="跟随身体", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
+        description="头发、裙子等物理链每个子步直接跟随它所挂的身体部位移动的比例。"
+                    "快速转身、跳跃时不再被甩飞、拧成一团；0 = MMD 原版，越大越稳但摆动越少")
+    iterations: IntProperty(
+        name="求解迭代", default=20, min=5, max=200,
+        description="关节求解的迭代次数，越高关节越不容易被拉过角度限制，烘焙越慢（Bullet 默认 10）")
+    smooth_motion: BoolProperty(
+        name="高速动作平滑", default=True,
+        description="跟随骨骼的刚体在每帧的物理子步之间平滑移动，而不是在帧开始时一步跳到位。"
+                    "动作很快时可大幅减少裙子、头发穿进身体；关闭则与 MMD 原版行为一致")
     threads: IntProperty(name="物理线程数", default=0, min=0, max=64,
                          description="0 = 自动（最多 8 线程，更多反而更慢）；1 = 单线程，结果和旧版完全一致")
     use_range: BoolProperty(name="指定帧范围", default=False,
@@ -473,6 +572,9 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
                 "--fps", str(s.fps), "--substeps", str(s.substeps)]
         if s.threads > 0:
             args += ["--threads", str(s.threads)]
+        if not s.smooth_motion:
+            args.append("--no-interp")
+        args += ["--follow", f"{s.follow:.3f}", "--iterations", str(s.iterations)]
         return args
 
     def _execute_scene(self, context):
@@ -517,6 +619,7 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
         self._tmp = poses + outs + [spec] + ([coll] if coll else []) + ([fpath] if fpath else [])
         self._scene_arms = [a for _r, a in models]
         self._scene_outs = outs
+        self._scene_poses = poses
         self._pose = poses[0]          # "from Blender" flag for offsets / timing
         self._sampler = pose_input.sample_scene(scene, self._scene_arms, colliders, f0, f1, poses, coll,
                                                 fields=self._fields)
@@ -527,10 +630,12 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
     def _apply_scene(self):
         """Write every model's result into its own physics layer (one generator, progress across models)."""
         n = len(self._scene_arms)
+        s = self._settings
         bones = muted = 0
         scale = f0 = f1 = 0
-        for k, (arm, out) in enumerate(zip(self._scene_arms, self._scene_outs)):
-            for kind, a, b in apply_bake(arm, BakeData(out), 0, self.report):
+        for k, (arm, out, pose_file) in enumerate(zip(self._scene_arms, self._scene_outs, self._scene_poses)):
+            for kind, a, b in apply_bake(arm, BakeData(out), 0, self.report, pose_path=pose_file,
+                                         to_action=s.write_mode == "ACTION", step=s.key_step):
                 if kind == "done":
                     nb_, scale, f0, f1, m_ = a
                     bones += nb_
@@ -579,6 +684,9 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
                 "--fps", str(s.fps), "--substeps", str(s.substeps)]
         if s.threads > 0:
             args += ["--threads", str(s.threads)]
+        if not s.smooth_motion:
+            args.append("--no-interp")
+        args += ["--follow", f"{s.follow:.3f}", "--iterations", str(s.iterations)]
         scene = context.scene
         f0, f1 = (s.start, max(s.start, s.end)) if s.use_range else (scene.frame_start, scene.frame_end)
         fobs = pose_input.scene_fields(scene) if s.use_fields else []
@@ -752,7 +860,8 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
             self._offset = 0
         else:
             self._offset = detect_frame_offset(arm, context.scene) if s.auto_offset else s.frame_offset
-        self._gen = apply_bake(arm, data, self._offset, self.report)
+        self._gen = apply_bake(arm, data, self._offset, self.report, pose_path=self._pose,
+                               to_action=s.write_mode == "ACTION", step=s.key_step)
         self._phase = "write"
         return {"RUNNING_MODAL"}
 
@@ -879,6 +988,7 @@ class CHERY_PT_mmd_bake(bpy.types.Panel):
         col.operator(CHERY_OT_mmd_detect_paths.bl_idname, icon="VIEWZOOM")
         _draw_fields(context, lay, s, vmd=s.source == "VMD")
         self._draw_range(context, lay, s, True)
+        _draw_output(lay, s)
         lay.operator(CHERY_OT_mmd_bake.bl_idname, icon="PHYSICS").scene_mode = False
         _draw_layers(lay, arm)
 
@@ -916,6 +1026,7 @@ class CHERY_PT_mmd_bake(bpy.types.Panel):
         box.prop(s, "inter_model")
         box.prop(s, "use_ground")
         self._draw_range(context, lay, s, False)
+        _draw_output(lay, s)
         op = lay.operator(CHERY_OT_mmd_bake.bl_idname, text="烘焙全部", icon="PHYSICS")
         op.scene_mode = True
         lay.label(text="使用 Blender 动作；每个模型的结果写入各自的物理层", icon="INFO")
@@ -929,12 +1040,25 @@ class CHERY_PT_mmd_bake(bpy.types.Panel):
         box.prop(s, "fps")
         box.prop(s, "substeps")
         box.prop(s, "threads")
+        box.prop(s, "smooth_motion")
+        box.prop(s, "follow", slider=True)
+        box.prop(s, "iterations")
         box = lay.box()
         box.label(text="其他", icon="PREFERENCES")
         box.prop(s, "clean_rig")
         if s.keep_mbk:   # debug option, set from Python; shown only so it can be switched off again
             box.prop(s, "keep_mbk")
             box.label(text="中间文件保存在 %TEMP%\\mmdbake_*，不会自动删除", icon="INFO")
+
+def _draw_output(lay, s):
+    box = lay.box()
+    row = box.row(align=True)
+    row.label(text="写入", icon="KEYFRAME")
+    row.prop(s, "write_mode", expand=True)
+    box.prop(s, "key_step")
+    if s.write_mode == "ACTION":
+        box.label(text="会替换原动作中物理骨骼的关键帧（可 Ctrl+Z 撤销）", icon="INFO")
+
 
 def _draw_fields(context, lay, s, vmd=False):
     obs = pose_input.scene_fields(context.scene)

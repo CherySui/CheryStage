@@ -16,7 +16,7 @@
 
 #include <string>
 
-class btDiscreteDynamicsWorld;
+class btDynamicsWorld;
 
 namespace fields
 {
@@ -25,6 +25,7 @@ namespace fields
     bool Active();
     // frame index relative to the file's first frame; frames are read in order (streamed files)
     bool SetFrame(unsigned frame);
-    void Install(btDiscreteDynamicsWorld* world);
+    // forces for one physics sub step (called from ticks.cpp before every sub step)
+    void Apply(btDynamicsWorld* world, float timeStep);
     unsigned Count();
 }

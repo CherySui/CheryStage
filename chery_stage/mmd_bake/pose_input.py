@@ -139,6 +139,43 @@ def sample_pose(scene, arm, frame_start, frame_end, path, chunk=8, fields=None):
     yield ("sampled", nf, None)
 
 
+def read_pose_bones(path, names, first_frame, frames):
+    """Pose matrices (armature space, Blender units) of some bones from a pose file written above
+    (v1 or v2), as {name: (frames, 4, 4) array} for the frame range of a bake. pose @ rest = bone pose."""
+    with open(path, "rb") as f:
+        if f.read(8) != b"MMDPOSE1":
+            raise RuntimeError("not a pose file")
+        ver, nb, nf, first = struct.unpack("<IIIi", f.read(16))
+        order = []
+        for _ in range(nb):
+            (n,) = struct.unpack("<I", f.read(4))
+            order.append(f.read(n).decode("utf-8", "replace"))
+            f.read(12)
+        offset = f.tell()
+    lead = 1 if ver == 2 else 0    # v2: armature world transform first
+    if first != first_frame or nf < frames:
+        return {}
+    raw = np.memmap(path, dtype=np.float32, mode="r", offset=offset, shape=(nf, nb + lead, 7))
+    idx = {n: i for i, n in enumerate(order)}
+    out = {}
+    for n in names:
+        i = idx.get(n)
+        if i is None:
+            continue
+        v = np.array(raw[:frames, i + lead], dtype=np.float64)
+        q = v[:, 0:4]
+        w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+        M = np.zeros((frames, 4, 4))
+        M[:, 0, 0] = 1 - 2 * (y * y + z * z); M[:, 0, 1] = 2 * (x * y - z * w); M[:, 0, 2] = 2 * (x * z + y * w)
+        M[:, 1, 0] = 2 * (x * y + z * w); M[:, 1, 1] = 1 - 2 * (x * x + z * z); M[:, 1, 2] = 2 * (y * z - x * w)
+        M[:, 2, 0] = 2 * (x * z - y * w); M[:, 2, 1] = 2 * (y * z + x * w); M[:, 2, 2] = 1 - 2 * (x * x + y * y)
+        M[:, :3, 3] = v[:, 4:7]
+        M[:, 3, 3] = 1.0
+        out[n] = M
+    del raw
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # scene mode: several armatures + passive rigid body colliders, one pass
 # --------------------------------------------------------------------------- #
