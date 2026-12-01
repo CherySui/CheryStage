@@ -7,7 +7,7 @@
       "id": "chery_stage",
       "name": "CheryStage",
       "tagline": "All-in-one MMD workflow: easing, physics bake, render export",
-      "version": "1.9.0",
+      "version": "1.10.0",
       "type": "add-on",
       "maintainer": "Chery",
       "license": [
@@ -28,9 +28,9 @@
       "platforms": [
         "windows-x64"
       ],
-      "archive_url": "./CheryStage_v1.9.0.zip",
-      "archive_size": 1562838,
-      "archive_hash": "sha256:d4f1cb4e9bbee76bd14678d343340d49df686d3f34b4d7b57e6bfdc11e3b3be8"
+      "archive_url": "./CheryStage_v1.10.0.zip",
+      "archive_size": 1576622,
+      "archive_hash": "sha256:7d4e45398f3a31ca98fe44fd441c073e3c0d7ba419c94902e9beb03b435222bd"
     }
   ]
 }
