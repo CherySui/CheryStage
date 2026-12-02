@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """CheryStage - MMD Physics Bake module
 
-Runs the bundled mmdbake.exe (saba + Bullet, MMD-style physics) on a PMX model and
-a VMD motion, then writes the simulated physics bones of the selected MMD Tools
-model as plain keyframes. Blender's own rigid body system is not used.
+Runs the bundled mmdbake.exe (saba + Bullet, MMD-style physics) on an MMD Tools model
+(read from the scene) and its motion, then writes the simulated physics bones as plain
+keyframes. Blender's own rigid body system is not used.
 """
 
 import os
@@ -20,6 +20,7 @@ from . import layers
 from . import paths
 from . import pose_input
 from . import progress_hud
+from . import scene_model
 
 ADDON_DIR = os.path.dirname(os.path.abspath(__file__))
 EXE_PATH = os.path.join(ADDON_DIR, "bin", "mmdbake.exe")
@@ -162,31 +163,41 @@ def write_curve_range(cb, data_path, index, group, xs, ys):
     if fc is None or not len(fc.keyframe_points):
         write_curve(cb, data_path, index, group, xs, ys)
         return
-    n = len(fc.keyframe_points)
-    co = np.empty(n * 2, dtype=np.float32)
-    fc.keyframe_points.foreach_get("co", co)
-    ip = np.empty(n, dtype=np.int32)
-    fc.keyframe_points.foreach_get("interpolation", ip)
-    co = co.reshape(n, 2)
-    keep = (co[:, 0] < xs[0] - 1e-3) | (co[:, 0] > xs[-1] + 1e-3)
-    all_x = np.concatenate([co[keep, 0], xs])
-    all_y = np.concatenate([co[keep, 1], ys])
-    all_ip = np.concatenate([ip[keep], np.full(len(xs), BEZIER_ID, dtype=np.int32)])
-    o = np.argsort(all_x, kind="stable")
-    grp = fc.group
-    cb.fcurves.remove(fc)
-    fc = cb.fcurves.new(data_path, index=index)   # new curve, not muted: the physics lives here now
-    fc.group = grp or group
-    fc.keyframe_points.add(len(o))
-    out = np.empty(len(o) * 2, dtype=np.float32)
-    out[0::2] = all_x[o]
-    out[1::2] = all_y[o]
-    fc.keyframe_points.foreach_set("co", out)
-    fc.keyframe_points.foreach_set("interpolation", all_ip[o])
+    kp = fc.keyframe_points
+    n, m = len(kp), len(xs)
+    old_x = np.empty(n * 2, dtype=np.float32)
+    kp.foreach_get("co", old_x)
+    old_x = old_x[0::2]
+    keep = (old_x < xs[0] - 1e-3) | (old_x > xs[-1] + 1e-3)
+    k = int(keep.sum())
+    # (attribute, numbers per key, type, value for new keys)
+    attrs = (("co", 2, np.float32, None), ("handle_left", 2, np.float32, None), ("handle_right", 2, np.float32, None),
+             ("interpolation", 1, np.int32, BEZIER_ID), ("handle_left_type", 1, np.int32, AUTO_CLAMPED_ID),
+             ("handle_right_type", 1, np.int32, AUTO_CLAMPED_ID), ("easing", 1, np.int32, EASING_ID),
+             ("amplitude", 1, np.float32, 0.0), ("period", 1, np.float32, 0.0), ("back", 1, np.float32, 1.70158))
+    new_co = np.column_stack([xs, ys]).astype(np.float32)
+    data = []
+    for name, w, t, value in attrs:
+        a = np.empty(n * w, dtype=t)
+        kp.foreach_get(name, a)
+        new = new_co if value is None else np.full((m, 1), value, dtype=t)
+        data.append((name, np.concatenate([a.reshape(n, w)[keep], new])))
+    o = np.argsort(data[0][1][:, 0], kind="stable")
+    kp.clear()
+    kp.add(k + m)
+    for name, a in data:
+        kp.foreach_set(name, a[o].ravel())
+    fc.mute = False   # the physics lives here now
     fc.update()
 
 
-BEZIER_ID = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["BEZIER"].value
+def _enum_id(prop, item):
+    return bpy.types.Keyframe.bl_rna.properties[prop].enum_items[item].value
+
+
+AUTO_CLAMPED_ID = _enum_id("handle_left_type", "AUTO_CLAMPED")
+EASING_ID = _enum_id("easing", "AUTO")
+BEZIER_ID = _enum_id("interpolation", "BEZIER")
 
 
 # --------------------------------------------------------------------------- #
@@ -408,9 +419,15 @@ class CheryMMDBakeSettings(bpy.types.PropertyGroup):
     tab: EnumProperty(
         name="页签",
         items=[("SINGLE", "单人", "单个模型的物理烘焙", "USER", 0),
-               ("SCENE", "场景", "多个模型、场景碰撞体一起烘焙", "SCENE_DATA", 1),
-               ("CONFIG", "配置", "物理参数与高级设置", "PREFERENCES", 2)],
+               ("SCENE", "场景", "多个模型、场景碰撞体一起烘焙", "SCENE_DATA", 1)],
         default="SINGLE")
+    quality: EnumProperty(
+        name="质量",
+        items=[("CLASSIC", "经典", "纯 MMD 式物理，与 1.9.0 及更早版本的默认一致：摆动最大，动作很快时容易穿模、甩飞"),
+               ("STANDARD", "标准", "适合大多数动作"),
+               ("INTENSE", "高烈度", "动作很快、很剧烈时用：穿模和甩飞更少，烘焙时间更长（实测约 2.5 倍）"),
+               ("CUSTOM", "自定义", "自己调整物理步频、平滑、跟随和迭代")],
+        default="STANDARD")
     inter_model: BoolProperty(name="模型之间碰撞", default=False,
                               description="不同模型的刚体互相碰撞（双人舞身体贴近时可能把头发、裙子挤爆，默认关闭）")
     use_ground: BoolProperty(name="默认地面", default=True,
@@ -430,7 +447,6 @@ class CheryMMDBakeSettings(bpy.types.PropertyGroup):
                         description="过渡后保持第一帧姿势让布料稳定的帧数")
     fps: FloatProperty(name="物理步频", default=120.0, min=30.0, max=1000.0,
                        description="物理内部每秒步数，越高越稳越慢")
-    substeps: IntProperty(name="最大子步", default=10, min=1, max=100)
     write_mode: EnumProperty(
         name="写入",
         items=[("LAYER", "物理层", "写入独立的 NLA 物理层，原动作不变，可开关、可删除、可加调整层"),
@@ -442,28 +458,59 @@ class CheryMMDBakeSettings(bpy.types.PropertyGroup):
     follow: FloatProperty(
         name="跟随身体", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
         description="头发、裙子等物理链每个子步直接跟随它所挂的身体部位移动的比例。"
-                    "快速转身、跳跃时不再被甩飞、拧成一团；0 = MMD 原版，越大越稳但摆动越少")
+                    "快速转身、跳跃时更不容易被甩飞、拧成一团；越大越稳但摆动越少，0 = 不跟随")
     iterations: IntProperty(
         name="求解迭代", default=20, min=5, max=200,
         description="关节求解的迭代次数，越高关节越不容易被拉过角度限制，烘焙越慢（Bullet 默认 10）")
     smooth_motion: BoolProperty(
         name="高速动作平滑", default=True,
         description="跟随骨骼的刚体在每帧的物理子步之间平滑移动，而不是在帧开始时一步跳到位。"
-                    "动作很快时可大幅减少裙子、头发穿进身体；关闭则与 MMD 原版行为一致")
+                    "动作很快时可减少裙子、头发穿进身体")
     threads: IntProperty(name="物理线程数", default=0, min=0, max=64,
-                         description="0 = 自动（最多 8 线程，更多反而更慢）；1 = 单线程，结果和旧版完全一致")
+                         description="0 = 自动（最多 8 线程，更多反而更慢）；1 = 单线程")
     use_range: BoolProperty(name="指定帧范围", default=False,
                             description="Blender 动作：默认用场景帧范围；VMD：默认用整个 VMD")
     start: IntProperty(name="起始帧", default=0, min=0)
     end: IntProperty(name="结束帧", default=1000, min=0)
-    clean_rig: BoolProperty(name="清除 MMD Tools 物理", default=True,
-                            description="若模型已 Build 物理，先 Clean，否则刚体会覆盖烘焙结果")
     keep_mbk: BoolProperty(name="保留中间文件", default=False)
     use_fields: BoolProperty(name="力场", default=True,
                              description="场景里的力场（风、力、涡流、湍流）作用于物理刚体；"
                                          "刚体世界的效果器权重同样生效")
     field_strength: FloatProperty(name="力场强度", default=1.0, min=0.0, soft_max=10.0,
                                   description="所有力场的强度倍率（1 = 按 Blender 中设置的强度）")
+
+
+# quality -> (physics rate, smooth motion, follow, solver iterations)
+QUALITY = {"CLASSIC": (120.0, False, 0.0, 10), "STANDARD": (120.0, True, 0.5, 20), "INTENSE": (480.0, True, 0.5, 20)}
+
+
+def physics_params(s):
+    return QUALITY.get(s.quality) or (s.fps, s.smooth_motion, s.follow, s.iterations)
+
+
+def _migrate(scene):
+    """Files saved before the quality presets: keep the physics settings the user had chosen."""
+    s = getattr(scene, "chery_mmd_bake", None)
+    if s is None or scene.library is not None:
+        return
+    if s.is_property_set("tab") and s.tab not in ("SINGLE", "SCENE"):   # the old settings tab
+        s.tab = "SINGLE"
+    if s.is_property_set("quality") or not any(
+            s.is_property_set(p) for p in ("fps", "smooth_motion", "follow", "iterations")):
+        return
+    now = (s.fps, s.smooth_motion, s.follow, s.iterations)
+    s.quality = next((q for q, v in QUALITY.items()
+                      if v[1] == now[1] and all(abs(v[i] - now[i]) < 1e-4 for i in (0, 2, 3))), "CUSTOM")
+
+
+@bpy.app.handlers.persistent
+def _migrate_all(*_args):
+    for sc in bpy.data.scenes:
+        try:
+            _migrate(sc)
+        except Exception as e:
+            print("[CheryStage mmd_bake] settings:", e)
+    return None
 
 
 class _Job:
@@ -534,17 +581,21 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
         if self._fields is not None:
             self._fields.close()
             self._fields = None
-        if not self._settings.keep_mbk:
-            for f in [self._out, self._pose] + list(self._tmp):
-                if f and os.path.isfile(f):
-                    try:
-                        os.remove(f)
-                    except OSError:
-                        pass
+        self._remove_tmp()
         _Job.running = False
         _Job.text = ""
         _redraw_ui()
         return {"CANCELLED"} if cancelled else {"FINISHED"}
+
+    def _remove_tmp(self):
+        if self._settings.keep_mbk:
+            return
+        for f in [self._out, self._pose] + list(self._tmp):
+            if f and os.path.isfile(f):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
 
     def _reader(self):
         for raw in iter(self._proc.stdout.readline, b""):
@@ -559,22 +610,63 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
         return self.execute(context)
 
     def _clean_rig(self, context, root):
-        if self._settings.clean_rig and root is not None and getattr(root.mmd_root, "is_built", False):
+        """Built MMD Tools physics would fight the bake (and moves the rigid bodies): clean it first.
+        Returns False if it is still built."""
+        if root is None or not getattr(root.mmd_root, "is_built", False):
+            return True
+        vl = context.view_layer
+        active, selected, hidden = vl.objects.active, list(context.selected_objects), root.hide_get()
+        mode = context.mode
+        try:
+            if active is not None and mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            for o in selected:
+                o.select_set(False)
+            root.hide_set(False)
+            root.select_set(True)
+            vl.objects.active = root      # MMD Tools works on the real active object
+            bpy.ops.mmd_tools.clean_rig()
+        except Exception as e:
+            print("[CheryStage mmd_bake] clean_rig:", e)
+        finally:
             try:
-                with context.temp_override(active_object=root, object=root,
-                                           selected_objects=[root], selected_editable_objects=[root]):
-                    bpy.ops.mmd_tools.clean_rig()
-            except Exception as e:
-                self.report({"WARNING"}, f"自动 Clean 物理失败，请手动点 MMD Tools 的 Clean：{e}")
+                root.select_set(False)
+                root.hide_set(hidden)
+                for o in selected:
+                    o.select_set(True)
+                vl.objects.active = active
+                if active is not None and mode == "POSE":
+                    bpy.ops.object.mode_set(mode="POSE")
+            except Exception:
+                pass
+        if root.mmd_root.is_built:
+            self.report({"ERROR"}, f"{root.name}：自动 Clean 物理失败，请先在 MMD Tools 里手动点 Clean")
+            return False
+        return True
+
+    def _model_file(self, root, arm, path):
+        """The model for mmdbake (Blender action input): built from the scene, or the PMX file if the
+        scene has no rigid bodies for it. None (and an error) if there is neither."""
+        if scene_model.has_physics(root):
+            scene_model.write_model(root, arm, path)
+            self._tmp.append(path)
+            return path
+        pmx, _ = paths.autofill(root, arm)
+        pmx = bpy.path.abspath(pmx) if pmx else ""
+        if os.path.isfile(pmx):
+            return pmx
+        name = root.name if root is not None else arm.name
+        self.report({"ERROR"}, f"{name}：场景里没有这个模型的物理刚体（导入时要勾选物理），也没找到 PMX 文件")
+        return None
 
     def _common_args(self, s):
-        args = ["--warmup", str(s.warmup), "--settle", str(s.settle),
-                "--fps", str(s.fps), "--substeps", str(s.substeps)]
+        fps, smooth, follow, iterations = physics_params(s)
+        args = ["--warmup", str(s.warmup), "--settle", str(s.settle), "--fps", str(fps),
+                "--follow", f"{follow:.3f}", "--iterations", str(iterations)]
         if s.threads > 0:
             args += ["--threads", str(s.threads)]
-        if not s.smooth_motion:
+        if not smooth:
             args.append("--no-interp")
-        args += ["--follow", f"{s.follow:.3f}", "--iterations", str(s.iterations)]
         return args
 
     def _execute_scene(self, context):
@@ -583,19 +675,18 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
         if not models:
             self.report({"ERROR"}, "场景里没有勾选参与烘焙的 MMD 模型")
             return None
-        pmxs = []
-        for root, arm in models:
-            pmx, _ = paths.autofill(root, arm)
-            pmx = bpy.path.abspath(pmx) if pmx else ""
-            if not os.path.isfile(pmx):
-                self.report({"ERROR"}, f"{root.name}：没找到 PMX 模型文件，请在单人页签里手动选择")
-                return None
-            pmxs.append(pmx)
         for root, _arm in models:
-            self._clean_rig(context, root)
+            if not self._clean_rig(context, root):
+                return None
         f0, f1 = (s.start, max(s.start, s.end)) if s.use_range else (scene.frame_start, scene.frame_end)
         tmp = tempfile.gettempdir()
         stamp = int(time.time())
+        pmxs = []
+        for k, (root, arm) in enumerate(models):
+            pmx = self._model_file(root, arm, os.path.join(tmp, f"mmdbake_{stamp}_{k}.pmx"))
+            if pmx is None:
+                return None
+            pmxs.append(pmx)
         poses = [os.path.join(tmp, f"mmdbake_{stamp}_{k}.mbp") for k in range(len(models))]
         outs = [os.path.join(tmp, f"mmdbake_{stamp}_{k}.mbk") for k in range(len(models))]
         colliders = pose_input.scene_colliders(scene)
@@ -616,7 +707,7 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
         scene_fps = scene.render.fps / (scene.render.fps_base or 1.0)
         self._args = [EXE_PATH, "--scene", spec] + self._common_args(s) + [
             "--dt", repr(1.0 / scene_fps), "--stream", str(os.getpid())]
-        self._tmp = poses + outs + [spec] + ([coll] if coll else []) + ([fpath] if fpath else [])
+        self._tmp += poses + outs + [spec] + ([coll] if coll else []) + ([fpath] if fpath else [])
         self._scene_arms = [a for _r, a in models]
         self._scene_outs = outs
         self._scene_poses = poses
@@ -659,34 +750,39 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
                 self.report({"ERROR"}, f"找不到 {EXE_PATH}")
                 return {"CANCELLED"}
             if self._execute_scene(context) is None:
+                self._remove_tmp()
                 return {"CANCELLED"}
             self._root = self._arm = None
             return self._start_modal(context, from_blender=True)
         self._root, self._arm = find_armature(context)
-        pmx, vmd = paths.autofill(self._root, self._arm)
-        pmx = bpy.path.abspath(pmx) if pmx else ""
-        vmd = bpy.path.abspath(vmd) if vmd else ""
+        if self._arm is None:
+            self.report({"ERROR"}, "先选中 MMD 模型")
+            return {"CANCELLED"}
         from_blender = s.source == "BLENDER"
         if not os.path.isfile(EXE_PATH):
             self.report({"ERROR"}, f"找不到 {EXE_PATH}")
             return {"CANCELLED"}
-        if not os.path.isfile(pmx):
-            self.report({"ERROR"}, "没找到 PMX 模型文件，请在面板里手动选择")
-            return {"CANCELLED"}
-        if not from_blender and not os.path.isfile(vmd):
-            self.report({"ERROR"}, "没找到 VMD 动作文件，请在面板里手动选择")
-            return {"CANCELLED"}
-
         stamp = int(time.time())
+        if not self._clean_rig(context, self._root):
+            return {"CANCELLED"}
+        if from_blender:
+            vmd = "-"
+            pmx = self._model_file(self._root, self._arm, os.path.join(tempfile.gettempdir(), f"mmdbake_{stamp}.pmx"))
+            if pmx is None:
+                return {"CANCELLED"}
+        else:   # a VMD needs the model's IK and append transforms: those only come from the PMX
+            pmx, vmd = paths.autofill(self._root, self._arm)
+            pmx = bpy.path.abspath(pmx) if pmx else ""
+            vmd = bpy.path.abspath(vmd) if vmd else ""
+            if not os.path.isfile(pmx):
+                self.report({"ERROR"}, "没找到 PMX 模型文件，请在面板里手动选择")
+                return {"CANCELLED"}
+            if not os.path.isfile(vmd):
+                self.report({"ERROR"}, "没找到 VMD 动作文件，请在面板里手动选择")
+                return {"CANCELLED"}
+
         self._out = os.path.join(tempfile.gettempdir(), f"mmdbake_{stamp}.mbk")
-        args = [EXE_PATH, pmx, "-" if from_blender else vmd, self._out,
-                "--warmup", str(s.warmup), "--settle", str(s.settle),
-                "--fps", str(s.fps), "--substeps", str(s.substeps)]
-        if s.threads > 0:
-            args += ["--threads", str(s.threads)]
-        if not s.smooth_motion:
-            args.append("--no-interp")
-        args += ["--follow", f"{s.follow:.3f}", "--iterations", str(s.iterations)]
+        args = [EXE_PATH, pmx, vmd, self._out] + self._common_args(s)
         scene = context.scene
         f0, f1 = (s.start, max(s.start, s.end)) if s.use_range else (scene.frame_start, scene.frame_end)
         fobs = pose_input.scene_fields(scene) if s.use_fields else []
@@ -699,8 +795,6 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
             else:              # VMD: nothing is sampled per frame, fields as on the current frame
                 pose_input.write_static_fields(scene, fobs, fpath, self._arm, s.field_strength)
         if from_blender:
-            # MMD Tools rigid bodies would fight the sampled pose: clean them first
-            self._clean_rig(context, self._root)
             self._pose = os.path.join(tempfile.gettempdir(), f"mmdbake_{stamp}.mbp")
             scene_fps = scene.render.fps / (scene.render.fps_base or 1.0)
             # --stream: mmdbake starts while the poses are still being read and follows the file
@@ -839,21 +933,12 @@ class CHERY_OT_mmd_bake(bpy.types.Operator):
         self._t_sim_end = time.time()
         self._t_sim = self._t_sim_end - self._t0
 
-        s, root, arm = self._settings, self._root, self._arm
+        s, arm = self._settings, self._arm
         if self._scene_arms:
             self._set(context, 0.70, "读取烘焙结果", 2, 0.0)
             self._gen = self._apply_scene()
             self._phase = "write"
             return {"RUNNING_MODAL"}
-        if s.clean_rig and root is not None and getattr(root.mmd_root, "is_built", False):
-            self._set(context, 0.70, "清除 MMD Tools 物理", 2, 0.0)
-            try:
-                with context.temp_override(active_object=root, object=root,
-                                           selected_objects=[root], selected_editable_objects=[root]):
-                    bpy.ops.mmd_tools.clean_rig()
-            except Exception as e:
-                self.report({"WARNING"}, f"自动 Clean 物理失败，请手动点 MMD Tools 的 Clean：{e}")
-
         self._set(context, 0.70, "读取烘焙结果", 2, 0.0)
         data = BakeData(self._out)
         if self._pose:
@@ -941,187 +1026,133 @@ class CHERY_PT_mmd_bake(bpy.types.Panel):
                 col.label(text=f"{_Job.text}  {shown * 100:.0f}%", icon="TIME")
             col.label(text="按 Esc 取消", icon="CANCEL")
             return
-        if s.tab == "SINGLE":
-            self._draw_single(context, lay, s)
-        elif s.tab == "SCENE":
+        if s.tab == "SCENE":
             self._draw_scene(context, lay, s)
         else:
-            self._draw_config(lay, s)
-
-    @staticmethod
-    def _draw_range(context, lay, s, allow_offset):
-        box = lay.box()
-        if allow_offset and s.source == "VMD":
-            row = box.row()
-            row.prop(s, "auto_offset")
-            sub = row.row()
-            sub.enabled = not s.auto_offset
-            sub.prop(s, "frame_offset")
-        elif not s.use_range:
-            box.label(text=f"帧范围：场景 {context.scene.frame_start} – {context.scene.frame_end}", icon="TIME")
-        box.prop(s, "use_range")
-        if s.use_range:
-            r = box.row(align=True)
-            r.prop(s, "start")
-            r.prop(s, "end")
+            self._draw_single(context, lay, s)
+        _draw_advanced(lay, s)
 
     def _draw_single(self, context, lay, s):
         root, arm = find_armature(context)
         if arm is None:
             lay.label(text="先选中 MMD 模型（根/骨架/网格均可）", icon="INFO")
             return
-        lay.label(text=f"骨架：{arm.name}", icon="ARMATURE_DATA")
-        if root is not None and getattr(root.mmd_root, "is_built", False):
-            lay.label(text="模型已 Build 物理，烘焙时会自动 Clean", icon="ERROR")
-        owner = paths.model_owner(root, arm)
-        if not owner.mmd_bake_pmx or not owner.mmd_bake_vmd:
-            ad = arm.animation_data
-            act = ad.action.name if ad and ad.action else ""
-            _schedule_autofill(owner.name, act)
-        lay.prop(s, "source", expand=True)
-        col = lay.column(align=True)
-        col.prop(owner, "mmd_bake_pmx")
-        if s.source == "VMD":
-            col.prop(owner, "mmd_bake_vmd")
-            if not owner.mmd_bake_vmd:
-                col.label(text="没检测到 VMD：先用 MMD Tools 导入动作，或手动选择", icon="INFO")
-        col.operator(CHERY_OT_mmd_detect_paths.bl_idname, icon="VIEWZOOM")
-        _draw_fields(context, lay, s, vmd=s.source == "VMD")
-        self._draw_range(context, lay, s, True)
-        _draw_output(lay, s)
+        lay.label(text=root.name if root is not None else arm.name, icon="ARMATURE_DATA")
+        lay.row().prop(s, "source", expand=True)
+        vmd = s.source == "VMD"
+        if vmd or not scene_model.has_physics(root):
+            owner = paths.model_owner(root, arm)
+            if not owner.mmd_bake_pmx or not owner.mmd_bake_vmd:
+                ad = arm.animation_data
+                _schedule_autofill(owner.name, ad.action.name if ad and ad.action else "")
+            col = lay.column(align=True)
+            if not vmd:
+                col.label(text="场景里没有这个模型的刚体，改用 PMX 文件", icon="INFO")
+            col.prop(owner, "mmd_bake_pmx")
+            if vmd:
+                col.prop(owner, "mmd_bake_vmd")
+            col.operator(CHERY_OT_mmd_detect_paths.bl_idname, icon="VIEWZOOM")
+        _draw_common(context, lay, s, vmd)
         lay.operator(CHERY_OT_mmd_bake.bl_idname, icon="PHYSICS").scene_mode = False
         _draw_layers(lay, arm)
 
     def _draw_scene(self, context, lay, s):
-        scene = context.scene
-        models = scene_models(scene)
-        box = lay.box()
-        box.label(text=f"模型（{len(models)}）", icon="ARMATURE_DATA")
+        models = scene_models(context.scene)
         if not models:
-            box.label(text="场景里没有 MMD 模型")
+            lay.label(text="场景里没有 MMD 模型", icon="INFO")
+            return
+        col = lay.box().column(align=True)
         for root, arm in models:
-            row = box.row(align=True)
+            row = col.row(align=True)
             row.prop(root, "mmd_bake_include", text="")
-            pmx = bpy.path.abspath(root.mmd_bake_pmx) if root.mmd_bake_pmx else ""
-            ok = bool(pmx) and os.path.isfile(pmx)
-            row.label(text=root.name, icon="CHECKMARK" if ok else "ERROR")
+            row.label(text=root.name)
             tr = layers.find_track(arm)
             if tr is not None:
                 op = row.operator(CHERY_OT_mmd_layer_toggle.bl_idname, text="", emboss=False,
                                   icon="PHYSICS" if not tr.mute else "HIDE_ON")
                 op.arm_name = arm.name
-            if not ok:
-                _schedule_autofill(root.name, "")
-        cols = pose_input.scene_colliders(scene)
-        box = lay.box()
-        box.label(text=f"碰撞体（{len(cols)}）", icon="MESH_CUBE")
-        if not cols:
-            box.label(text="把物体的刚体类型设为「被动」即可作为碰撞体", icon="INFO")
-        for ob in cols[:12]:
-            box.label(text=f"{ob.name}　{ob.rigid_body.collision_shape}")
-        if len(cols) > 12:
-            box.label(text=f"…… 还有 {len(cols) - 12} 个")
-        _draw_fields(context, lay, s)
-        box = lay.box()
-        box.prop(s, "inter_model")
-        box.prop(s, "use_ground")
-        self._draw_range(context, lay, s, False)
-        _draw_output(lay, s)
-        op = lay.operator(CHERY_OT_mmd_bake.bl_idname, text="烘焙全部", icon="PHYSICS")
-        op.scene_mode = True
-        lay.label(text="使用 Blender 动作；每个模型的结果写入各自的物理层", icon="INFO")
-
-    @staticmethod
-    def _draw_config(lay, s):
-        box = lay.box()
-        box.label(text="物理参数", icon="PHYSICS")
-        box.prop(s, "warmup")
-        box.prop(s, "settle")
-        box.prop(s, "fps")
-        box.prop(s, "substeps")
-        box.prop(s, "threads")
-        box.prop(s, "smooth_motion")
-        box.prop(s, "follow", slider=True)
-        box.prop(s, "iterations")
-        box = lay.box()
-        box.label(text="其他", icon="PREFERENCES")
-        box.prop(s, "clean_rig")
-        if s.keep_mbk:   # debug option, set from Python; shown only so it can be switched off again
-            box.prop(s, "keep_mbk")
-            box.label(text="中间文件保存在 %TEMP%\\mmdbake_*，不会自动删除", icon="INFO")
-
-def _draw_output(lay, s):
-    box = lay.box()
-    row = box.row(align=True)
-    row.label(text="写入", icon="KEYFRAME")
-    row.prop(s, "write_mode", expand=True)
-    box.prop(s, "key_step")
-    if s.write_mode == "ACTION":
-        box.label(text="会替换原动作中物理骨骼的关键帧（可 Ctrl+Z 撤销）", icon="INFO")
+        n = len(pose_input.scene_colliders(context.scene))
+        lay.label(text=f"碰撞体：{n} 个" if n else "碰撞体：无（可用被动刚体）", icon="MESH_CUBE")
+        row = lay.row(align=True)
+        row.prop(s, "inter_model", toggle=True)
+        row.prop(s, "use_ground", toggle=True)
+        _draw_common(context, lay, s, False)
+        lay.operator(CHERY_OT_mmd_bake.bl_idname, text="烘焙全部", icon="PHYSICS").scene_mode = True
 
 
-def _draw_fields(context, lay, s, vmd=False):
+def _draw_common(context, lay, s, vmd):
+    """What every bake needs: quality, frame range, output (and force fields if there are any)."""
+    lay.prop(s, "quality")
+    if s.quality == "CUSTOM":
+        col = lay.column(align=True)
+        col.prop(s, "fps")
+        col.prop(s, "follow", slider=True)
+        col.prop(s, "iterations")
+        col.prop(s, "smooth_motion")
+    row = lay.row(align=True)
+    row.prop(s, "use_range", text="" if s.use_range else (
+        "指定帧范围（默认整个 VMD）" if vmd else
+        f"指定帧范围（默认 {context.scene.frame_start} – {context.scene.frame_end}）"))
+    if s.use_range:
+        row.prop(s, "start")
+        row.prop(s, "end")
+    row = lay.row(align=True)
+    row.prop(s, "write_mode", text="")
+    row.prop(s, "key_step")
     obs = pose_input.scene_fields(context.scene)
-    box = lay.box()
-    row = box.row(align=True)
-    row.prop(s, "use_fields", text=f"力场（{len(obs)}）", icon="FORCE_WIND")
-    if not obs:
-        box.label(text="添加 → 力场（风 / 力 / 涡流 / 湍流）即可作用于物理", icon="INFO")
-        return
-    if not s.use_fields:
-        return
-    row.prop(s, "field_strength", text="强度")
-    for ob in obs[:6]:
-        box.label(text=f"{ob.name}　{ob.field.type}  {ob.field.strength:g}")
-    if len(obs) > 6:
-        box.label(text=f"…… 还有 {len(obs) - 6} 个")
-    if vmd:
-        box.label(text="VMD 模式下力场固定为当前帧的状态（不随动画变化）", icon="INFO")
+    if obs:
+        row = lay.row(align=True)
+        row.prop(s, "use_fields", text=f"力场（{len(obs)}）", icon="FORCE_WIND")
+        if s.use_fields:
+            row.prop(s, "field_strength", text="强度")
+            if vmd:
+                lay.label(text="VMD：力场固定为当前帧的状态", icon="INFO")
 
 
-def _draw_adjust(box, arm, has_physics):
-    atr = layers.find_adjust_track(arm)
-    row = box.row(align=True)
-    if atr is None:
-        if not has_physics:
-            return
-        sub = row.row(align=True)
-        sub.operator(CHERY_OT_mmd_adjust.bl_idname, text="新建调整层", icon="ADD").mode = "CREATE"
+def _draw_advanced(lay, s):
+    header, body = lay.panel("CHERY_mmd_bake_advanced", default_closed=True)
+    header.label(text="高级")
+    if body is None:
         return
-    editing = layers.is_editing_adjust(arm)
-    on = not atr.mute
-    row.operator(CHERY_OT_mmd_adjust.bl_idname, text="", emboss=False,
-                 icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT").mode = "TOGGLE"
-    row.label(text=f"调整层  {layers.adjust_key_count(arm)} 个关键帧", icon="GREASEPENCIL")
-    row.operator(CHERY_OT_mmd_adjust_delete.bl_idname, text="", icon="TRASH")
-    if editing:
-        box.operator(CHERY_OT_mmd_adjust.bl_idname, text="完成编辑", icon="CHECKMARK", depress=True).mode = "DONE"
-        box.label(text="在姿态模式下给物理骨骼 K 帧，只记录相对物理的偏移", icon="INFO")
-    else:
-        box.operator(CHERY_OT_mmd_adjust.bl_idname, text="编辑调整层", icon="KEYINGSET").mode = "EDIT"
+    col = body.column(align=True)
+    col.prop(s, "warmup")
+    col.prop(s, "settle")
+    col.prop(s, "threads")
+    if s.source == "VMD" and s.tab == "SINGLE":
+        row = body.row()
+        row.prop(s, "auto_offset")
+        sub = row.row()
+        sub.enabled = not s.auto_offset
+        sub.prop(s, "frame_offset")
+    if s.keep_mbk:   # debug option, set from Python; shown only so it can be switched off again
+        body.prop(s, "keep_mbk")
+        body.label(text="中间文件保存在 %TEMP%\\mmdbake_*，不会自动删除", icon="INFO")
 
 
 def _draw_layers(lay, arm):
+    """Physics / adjust layer rows; nothing until there is a layer."""
+    tr, atr = layers.find_track(arm), layers.find_adjust_track(arm)
+    if tr is None and atr is None:
+        return
     box = lay.box()
-    box.label(text="动画层", icon="NLA")
-    tr = layers.find_track(arm)
-    _draw_adjust(box, arm, tr is not None)
-    row = box.row(align=True)
-    if tr is None:
-        row.label(text="物理层：尚未烘焙", icon="PHYSICS")
+    if atr is None:
+        box.operator(CHERY_OT_mmd_adjust.bl_idname, text="新建调整层", icon="ADD").mode = "CREATE"
     else:
-        on = not tr.mute
-        op = row.operator(CHERY_OT_mmd_layer_toggle.bl_idname, text="", icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT", emboss=False)
-        act = layers.physics_action(arm)
-        row.label(text=f"物理层  {act.name if act else ''}", icon="PHYSICS")
+        row = box.row(align=True)
+        row.operator(CHERY_OT_mmd_adjust.bl_idname, text="", emboss=False,
+                     icon="CHECKBOX_DEHLT" if atr.mute else "CHECKBOX_HLT").mode = "TOGGLE"
+        row.label(text=f"调整层（{layers.adjust_key_count(arm)} 帧）")
+        if layers.is_editing_adjust(arm):
+            row.operator(CHERY_OT_mmd_adjust.bl_idname, text="完成编辑", icon="CHECKMARK", depress=True).mode = "DONE"
+        else:
+            row.operator(CHERY_OT_mmd_adjust.bl_idname, text="编辑", icon="KEYINGSET").mode = "EDIT"
+        row.operator(CHERY_OT_mmd_adjust_delete.bl_idname, text="", icon="TRASH")
+    if tr is not None:
+        row = box.row(align=True)
+        row.operator(CHERY_OT_mmd_layer_toggle.bl_idname, text="", emboss=False,
+                     icon="CHECKBOX_DEHLT" if tr.mute else "CHECKBOX_HLT")
+        row.label(text="物理层")
         row.operator(CHERY_OT_mmd_layer_delete.bl_idname, text="", icon="TRASH")
-    row = box.row(align=True)
-    mot = layers.motion_action(arm)
-    row.label(text="", icon="CHECKBOX_HLT")
-    row.label(text=f"动作层  {mot.name if mot else '（无）'}", icon="ACTION")
-    n = layers.muted_count(arm)
-    if n and tr is not None and not tr.mute:
-        box.label(text=f"动作层里 {n} 条物理骨骼通道已静音", icon="INFO")
 
 
 class CHERY_OT_mmd_layer_toggle(bpy.types.Operator):
@@ -1302,10 +1333,16 @@ def register():
     bpy.types.Scene.chery_mmd_bake = PointerProperty(type=CheryMMDBakeSettings)
     bpy.types.Object.mmd_bake_include = BoolProperty(name="参与烘焙", default=True,
                                                     description="场景烘焙时包含这个模型")
+    bpy.app.handlers.load_post.append(_migrate_all)
+    bpy.app.timers.register(_migrate_all, first_interval=0.0)   # the file that is already open
 
 
 def unregister():
     progress_hud.stop()
+    if _migrate_all in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_migrate_all)
+    if bpy.app.timers.is_registered(_migrate_all):
+        bpy.app.timers.unregister(_migrate_all)
     del bpy.types.Object.mmd_bake_include
     del bpy.types.Scene.chery_mmd_bake
     for c in reversed(classes):
